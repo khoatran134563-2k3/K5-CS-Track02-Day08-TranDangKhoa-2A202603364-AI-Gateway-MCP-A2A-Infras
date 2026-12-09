@@ -56,29 +56,54 @@ class IdempotencyConflict(Exception):
 def make_key(workflow_id: str, step: str) -> str:
     """Key TẤT ĐỊNH cho một bước của một workflow: retry phải ra đúng key cũ.
     (Đừng dùng uuid4() hay thời gian — mỗi lần retry sẽ ra key mới.)"""
-    # TODO R2.1
-    raise NotImplementedError("TODO R2.1: make_key")
+    return json.dumps([workflow_id, step], separators=(",", ":"))
 
 
 class Ledger:
     def __init__(self, db_path: str) -> None:
         self._db = sqlite3.connect(db_path)
-        # TODO R2.2: tạo bảng ledger nếu chưa có: key (khoá chính), payload (JSON), status, result (JSON)
+        with self._db:
+            self._db.execute("""
+                CREATE TABLE IF NOT EXISTS ledger (
+                    key TEXT PRIMARY KEY NOT NULL,
+                    payload TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'done')),
+                    result TEXT
+                )
+            """)
 
     def get(self, key: str) -> dict | None:
         """None nếu chưa có key; ngược lại {"payload": dict, "status": "pending"|"done", "result": dict|None}."""
-        # TODO R2.3
-        raise NotImplementedError("TODO R2.3: Ledger.get")
+        row = self._db.execute(
+            "SELECT payload, status, result FROM ledger WHERE key = ?", (key,)
+        ).fetchone()
+        if row is None:
+            return None
+        payload, status, result = row
+        return {
+            "payload": json.loads(payload),
+            "status": status,
+            "result": json.loads(result) if result is not None else None,
+        }
 
     def put_pending(self, key: str, payload: dict) -> None:
         """Ghi ý định: dòng mới với status 'pending'. Nhớ commit()."""
-        # TODO R2.4
-        raise NotImplementedError("TODO R2.4: Ledger.put_pending")
+        with self._db:
+            self._db.execute(
+                "INSERT INTO ledger (key, payload, status) VALUES (?, ?, 'pending') "
+                "ON CONFLICT(key) DO NOTHING",
+                (key, json.dumps(payload)),
+            )
+            if self.get(key)["payload"] != payload:
+                raise IdempotencyConflict(f"Payload khác cho idempotency key {key!r}.")
 
     def mark_done(self, key: str, result: dict) -> None:
         """Chuyển dòng sang 'done' và lưu kết quả. Nhớ commit()."""
-        # TODO R2.5
-        raise NotImplementedError("TODO R2.5: Ledger.mark_done")
+        with self._db:
+            self._db.execute(
+                "UPDATE ledger SET status = 'done', result = ? WHERE key = ? AND status = 'pending'",
+                (json.dumps(result), key),
+            )
 
     def close(self) -> None:
         self._db.close()
@@ -86,16 +111,27 @@ class Ledger:
 
 def issue_refund_once(ledger: Ledger, api: PaymentAPI, key: str, order_id: str, amount: int,
                       now: float) -> dict:
-    """Hoàn tiền đúng một lần cho `key`, kể cả khi bị gọi lại nhiều lần / sau khi worker chết.
+    """Ghi ý định trước khi hoàn tiền và đối soát theo mã tham chiếu.
 
-    payload = {"order_id": order_id, "amount": amount}
-      - Ledger chưa có key  → put_pending(key, payload)  →  gọi API  →  mark_done
-      - Có key, payload khác → raise IdempotencyConflict
-      - Có key, status done  → trả result đã lưu, KHÔNG gọi API
-      - Có key, status pending (lần trước chết giữa chừng):
-            api.find_by_reference(key) thấy → mark_done rồi trả về
-            không thấy                     → gọi API rồi mark_done
-    Luôn truyền idempotency_key=key khi gọi api.refund(...).
+    Dòng pending có thể đã được một worker khác xử lý kể từ lúc ghi ý định.
+    Dòng done trả về kết quả đã lưu. Cùng key với payload khác là xung đột.
     """
-    # TODO R2.6
-    raise NotImplementedError("TODO R2.6: issue_refund_once")
+    payload = {"order_id": order_id, "amount": amount}
+    if ledger.get(key) is None:
+        ledger.put_pending(key, payload)
+
+    # The intent is committed first. Hold a write transaction across
+    # reconciliation and payment so competing workers cannot both act on it.
+    with ledger._db:
+        ledger._db.execute("BEGIN IMMEDIATE")
+        entry = ledger.get(key)
+        if entry["payload"] != payload:
+            raise IdempotencyConflict(f"Payload khác cho idempotency key {key!r}.")
+        if entry["status"] == "done":
+            return entry["result"]
+
+        result = api.find_by_reference(key)
+        if result is None:
+            result = api.refund(order_id, amount, now, idempotency_key=key)
+        ledger.mark_done(key, result)
+        return result
